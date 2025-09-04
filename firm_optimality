@@ -1,0 +1,282 @@
+# ECON 413 — Static Firm GUI with Always-On Baseline (Williamson 6e, Ch. 4)
+# Plot 1: Revenue Y(N) = z K^α N^{1−α} and Variable Cost VC(N) = w N vs N,
+#         with vertical lines at N* (current solid, baseline dashed) and points on both curves.
+# Plot 2: MPL schedule w(N) = (1−α) z K^α N^{−α} vs N,
+#         with the baseline MPL dashed, current MPL solid; horizontal wage lines (current solid, baseline dashed),
+#         and dots at (N*, w) for both scenarios.
+#
+# Sliders: z ∈ [0, 10], α ∈ [0, 1], w ∈ [0, 10]
+# K is FIXED (no slider). Edit K_CONST to change it.
+
+library(shiny)
+library(ggplot2)
+
+# -------------------------
+# Fixed capital (no slider)
+# -------------------------
+K_CONST <- 1   # <<— change if desired
+
+# -------------------------
+# Defaults = Baseline
+# -------------------------
+DEFAULTS <- list(
+  z = 1,
+  alpha = 0.33,
+  w = 1
+)
+
+# -------------------------
+# Helper functions
+# -------------------------
+
+# Unconstrained interior optimum (valid if α∈(0,1) and w>0):
+# N* = [((1−α) z)/w]^(1/α) * K
+nd_star_unconstrained <- function(alpha, z, w, K) {
+  if (alpha > 0 && alpha < 1 && w > 0) {
+    return((((1 - alpha) * z) / w)^(1 / alpha) * K)
+  }
+  NA_real_
+}
+
+# Choose a display N* (handles endpoints/degeneracies and clamps to [0, Nmax])
+choose_nd_star <- function(alpha, z, w, K, Nmax) {
+  if (z <= 0) return(0)                # No revenue, pick N=0 unless wage ≤ 0 (indifferent)
+  if (alpha <= 0) {                    # Y = z*N, π' = z − w
+    if (w > z) return(0)
+    if (w < z) return(Nmax)
+    return(min(Nmax, 0.5 * Nmax))      # indifferent
+  }
+  if (alpha >= 1) {                    # Y = z*K independent of N
+    if (w > 0) return(0)
+    return(0)                          # indifferent; show 0
+  }
+  if (w <= 0) return(Nmax)             # w ≤ 0: choose upper bound
+  nd <- nd_star_unconstrained(alpha, z, w, K)
+  if (!is.finite(nd) || is.na(nd)) return(0)
+  max(0, min(nd, Nmax))
+}
+
+# Suggest a domain for N based on a candidate N*; cap for readability
+suggest_domain <- function(alpha, z, w, K) {
+  nd_hat <- nd_star_unconstrained(alpha, z, max(w, 1e-9), K)
+  base <- if (is.finite(nd_hat) && !is.na(nd_hat)) nd_hat else 1
+  Nmax <- min(max(1, 1.5 * base), 10) # [0, Nmax], absolute cap at 10
+  c(0, Nmax)
+}
+
+# Revenue and cost
+Y_fun  <- function(N, z, alpha, K) z * (K^alpha) * (N^(1 - alpha))
+VC_fun <- function(N, w) w * N
+
+# MPL schedule: w(N) = (1−α) z K^α N^{−α}
+mpl_fun <- function(N, z, alpha, K) (1 - alpha) * z * (K^alpha) * (N^(-alpha))
+
+ui <- fluidPage(
+  titlePanel("Static Firm GUI — Baseline (dashed) vs Current (solid)"),
+  
+  fluidRow(
+    column(
+      width = 4,
+      wellPanel(
+        h4("Parameters (Current)"),
+        sliderInput("z", "z (Total Factor Productivity)", min = 0, max = 10,
+                    value = DEFAULTS$z, step = 0.001),
+        sliderInput("alpha", HTML("&alpha; (Cobb–Douglas parameter)"), min = 0, max = 1,
+                    value = DEFAULTS$alpha, step = 0.001),
+        sliderInput("w", "w (Real wage)", min = 0, max = 10,
+                    value = DEFAULTS$w, step = 0.001),
+        
+        actionButton("reset", "Reset to Baseline"),
+        tags$hr(),
+        withMathJax(
+          helpText(HTML(
+            paste0(
+              "<b>Production & Cost:</b> \\(Y(N) = z K^{\\alpha} N^{1-\\alpha}\\), ",
+              "\\(\\text{VC}(N) = w N\\). &nbsp;&nbsp; ",
+              "<b>Interior optimum:</b> \\(N^{\\*} = ",
+              "\\left(\\tfrac{(1-\\alpha)z}{w}\\right)^{1/\\alpha} K\\).<br/>",
+              "<b>MPL schedule:</b> \\(w(N) = (1-\\alpha) z K^{\\alpha} N^{-\\alpha}\\).<br/>",
+              "<small>Baseline (defaults) shown as <em>dashed</em>; Current (sliders) shown as <em>solid</em>. ",
+              "K is fixed at ", K_CONST, ".</small>"
+            )
+          ))
+        )
+      ),
+      
+      wellPanel(
+        h4("Optima (display domain)"),
+        uiOutput("optimum_text"),
+        tags$small("If the interior formula is inapplicable (endpoints, zero wage), the display shows a boundary within the plotting range.")
+      )
+    ),
+    
+    column(
+      width = 8,
+      fluidRow(
+        column(
+          width = 12,
+          h4("1) Firm Revenue vs Variable Cost"),
+          plotOutput("plot_rev_cost", height = "420px")
+        )
+      ),
+      fluidRow(
+        column(
+          width = 12,
+          h4("2) Optimal Labor Demand"),
+          plotOutput("plot_mpl", height = "420px")
+        )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  
+  observeEvent(input$reset, {
+    updateSliderInput(session, "z",     value = DEFAULTS$z)
+    updateSliderInput(session, "alpha", value = DEFAULTS$alpha)
+    updateSliderInput(session, "w",     value = DEFAULTS$w)
+  })
+  
+  # --- Baseline and Current parameter lists ---
+  params_baseline <- reactive({
+    list(z = DEFAULTS$z, alpha = DEFAULTS$alpha, w = DEFAULTS$w, K = K_CONST)
+  })
+  params_current <- reactive({
+    list(z = input$z, alpha = input$alpha, w = input$w, K = K_CONST)
+  })
+  
+  # --- Domain: choose max of baseline/current suggested domains so neither is truncated ---
+  domain <- reactive({
+    b <- params_baseline(); c <- params_current()
+    db <- suggest_domain(b$alpha, b$z, b$w, b$K)
+    dc <- suggest_domain(c$alpha, c$z, c$w, c$K)
+    Nmin <- min(db[1], dc[1])
+    Nmax <- max(db[2], dc[2])
+    c(Nmin, Nmax)
+  })
+  
+  # --- Display optima (clamped to domain) ---
+  nd_star_baseline <- reactive({
+    rng <- domain()
+    b <- params_baseline()
+    choose_nd_star(b$alpha, b$z, b$w, b$K, Nmax = rng[2])
+  })
+  nd_star_current <- reactive({
+    rng <- domain()
+    c <- params_current()
+    choose_nd_star(c$alpha, c$z, c$w, c$K, Nmax = rng[2])
+  })
+  
+  output$optimum_text <- renderUI({
+    rng <- domain()
+    b <- params_baseline(); c <- params_current()
+    nd_b <- nd_star_baseline(); nd_c <- nd_star_current()
+    
+    Yb  <- Y_fun(nd_b, b$z, b$alpha, b$K);  VCb <- VC_fun(nd_b, b$w)
+    Yc  <- Y_fun(nd_c, c$z, c$alpha, c$K);  VCc <- VC_fun(nd_c, c$w)
+    
+    HTML(sprintf(
+      paste0(
+        "<b>Baseline</b> — N*: <b>%.4f</b>, Y(N*): <b>%.4f</b>, wN*: <b>%.4f</b><br/>",
+        "<b>Current</b>  — N*: <b>%.4f</b>, Y(N*): <b>%.4f</b>, wN*: <b>%.4f</b><br/>",
+        "<span style='color:#666;'>N-range: [0, %.2f]</span>"
+      ),
+      nd_b, Yb, VCb, nd_c, Yc, VCc, domain()[2]
+    ))
+  })
+  
+  # --- Plot 1: Revenue and Cost with both scenarios and vertical lines at N* ---
+  output$plot_rev_cost <- renderPlot({
+    rng <- domain()
+    N <- seq(rng[1], rng[2], length.out = 700)
+    
+    b <- params_baseline(); c <- params_current()
+    nd_b <- nd_star_baseline(); nd_c <- nd_star_current()
+    
+    df <- rbind(
+      data.frame(N = N, value = Y_fun(N, b$z, b$alpha, b$K), Curve = "Revenue:  z K^α N^{1−α}", Scenario = "Baseline"),
+      data.frame(N = N, value = VC_fun(N, b$w),             Curve = "Variable cost:  w N",       Scenario = "Baseline"),
+      data.frame(N = N, value = Y_fun(N, c$z, c$alpha, c$K), Curve = "Revenue:  z K^α N^{1−α}", Scenario = "Current"),
+      data.frame(N = N, value = VC_fun(N, c$w),             Curve = "Variable cost:  w N",       Scenario = "Current")
+    )
+    
+    # Values at N*
+    Yb_star  <- Y_fun(nd_b, b$z, b$alpha, b$K)
+    VCb_star <- VC_fun(nd_b, b$w)
+    Yc_star  <- Y_fun(nd_c, c$z, c$alpha, c$K)
+    VCc_star <- VC_fun(nd_c, c$w)
+    
+    ggplot(df, aes(x = N, y = value, color = Curve, linetype = Scenario)) +
+      geom_line(size = 1.25) +
+      # Vertical lines at N*
+      { if (is.finite(nd_b)) geom_segment(aes(x = nd_b, xend = nd_b, y = 0, yend = max(Yb_star, VCb_star),
+                                              linetype = "Baseline"),
+                                          color = "gray30", inherit.aes = FALSE) } +
+      { if (is.finite(nd_c)) geom_segment(aes(x = nd_c, xend = nd_c, y = 0, yend = max(Yc_star, VCc_star),
+                                              linetype = "Current"),
+                                          color = "gray10", inherit.aes = FALSE) } +
+      # Points at N* (current = filled, baseline = hollow)
+      { if (is.finite(nd_b)) geom_point(aes(x = nd_b, y = Yb_star), shape = 21, size = 3, stroke = 1.1,
+                                        fill = NA, color = "#1f77b4", inherit.aes = FALSE) } +
+      { if (is.finite(nd_b)) geom_point(aes(x = nd_b, y = VCb_star), shape = 21, size = 3, stroke = 1.1,
+                                        fill = NA, color = "#d62728", inherit.aes = FALSE) } +
+      { if (is.finite(nd_c)) geom_point(aes(x = nd_c, y = Yc_star),  color = "#1f77b4", size = 3,
+                                        inherit.aes = FALSE) } +
+      { if (is.finite(nd_c)) geom_point(aes(x = nd_c, y = VCc_star), color = "#d62728", size = 3,
+                                        inherit.aes = FALSE) } +
+      scale_color_manual(values = c("Revenue:  z K^α N^{1−α}" = "#1f77b4",
+                                    "Variable cost:  w N"     = "#d62728")) +
+      scale_linetype_manual(values = c("Baseline" = "22", "Current" = "solid")) +
+      labs(x = expression(N^d~"(labor input)"),
+           y = "Revenue / Variable Cost",
+           color = NULL, linetype = NULL,
+           subtitle = "Baseline (dashed) vs Current (solid); vertical lines at N*") +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "top")
+  })
+  
+  # --- Plot 2: MPL curves with both scenarios, wage lines, and equilibrium dots ---
+  output$plot_mpl <- renderPlot({
+    rng <- domain()
+    # Avoid N=0 blowup when α>0
+    eps_b <- if (DEFAULTS$alpha > 0) 1e-6 else 0
+    eps_c <- if (input$alpha   > 0) 1e-6 else 0
+    N <- seq(min(eps_b, eps_c), rng[2], length.out = 700)
+    
+    b <- params_baseline(); c <- params_current()
+    nd_b <- nd_star_baseline(); nd_c <- nd_star_current()
+    
+    df_mpl <- rbind(
+      data.frame(N = N, wN = mpl_fun(N, b$z, b$alpha, b$K), Scenario = "Baseline"),
+      data.frame(N = N, wN = mpl_fun(N, c$z, c$alpha, c$K), Scenario = "Current")
+    )
+    
+    ggplot(df_mpl, aes(x = N, y = wN, linetype = Scenario)) +
+      geom_line(size = 1.25, color = "#1f77b4") +
+      # Wage lines (current solid, baseline dashed)
+      geom_hline(yintercept = b$w, linetype = "22",  color = "gray40") +
+      geom_hline(yintercept = c$w, linetype = "solid", color = "gray20") +
+      # Dots at equilibria (intersection with wage)
+      { if (is.finite(nd_b)) geom_point(aes(x = nd_b, y = b$w), shape = 21, size = 3, stroke = 1.1,
+                                        fill = NA, color = "#d62728", inherit.aes = FALSE) } +
+      { if (is.finite(nd_c)) geom_point(aes(x = nd_c, y = c$w), size = 3, color = "#d62728",
+                                        inherit.aes = FALSE) } +
+      scale_linetype_manual(values = c("Baseline" = "22", "Current" = "solid")) +
+      labs(x = expression(N^d~"(labor input)"), y = "w",
+           subtitle = "MPL: Baseline (dashed) vs Current (solid); wage lines shown (baseline dashed, current solid)") +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "top")
+  })
+}
+
+shinyApp(ui, server)
+
+#------------------------------------To Do--------------------------------------
+# 1. Form hypotheses for what will happen when you change each of the three sliders.
+# 2. What do you notice when you change total factor productivity? 
+#    Does it match your priors/hypothesis?
+# 3. What do you notice when you change how capital-intensive production is? 
+#    Does it match your priors/hypothesis? How might this relate to AI?
+# 4. What do you notice when you change the wage? 
+#    Does it match your priors/hypothesis?
