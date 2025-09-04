@@ -1,0 +1,435 @@
+# Income–Substitution Effects + Labor Supply Curve (y = wage)
+# ECON 413 (Williamson 6e, Ch. 4)
+
+library(shiny)
+library(ggplot2)
+library(grid)
+
+BASE <- list(
+  eta   = 0.5,   # Frisch elasticity
+  gamma = 2.0,   # <-- default gamma increased to 2
+  ybar  = 0.0,   # non-labor income (π - T)
+  sigma = 1.0,   # CRRA curvature (1 = log)
+  w0    = 1.0,   # old wage
+  w1    = 1.6    # new wage
+)
+
+# ---------- Helpers ----------
+pow_of <- function(eta) 1 + 1/eta
+
+u_CRRA <- function(C, sigma) {
+  if (any(C <= 0)) stop("Consumption must be positive.")
+  if (abs(sigma - 1) < 1e-12) log(C) else (C^(1 - sigma) - 1) / (1 - sigma)
+}
+
+U_of <- function(H, C, eta, gamma, sigma) {
+  pow <- pow_of(eta)
+  u_CRRA(C, sigma) - gamma * (H^pow) / pow
+}
+
+C_on_IC <- function(H, a, eta, gamma, sigma) {
+  pow <- pow_of(eta)
+  base <- a + gamma * (H^pow) / pow
+  if (abs(sigma - 1) < 1e-12) {
+    exp(base)
+  } else {
+    inside <- 1 + (1 - sigma) * base
+    (pmax(inside, 1e-12))^(1 / (1 - sigma))
+  }
+}
+
+uprime_C <- function(C, sigma) {
+  if (abs(sigma) < 1e-12) 1 else C^(-sigma)
+}
+
+C_on_budget <- function(H, w, ybar) w * H + ybar
+
+# Marshallian optimum (interior if possible; otherwise boundary along budget)
+solve_marshallian <- function(eta, w, ybar, gamma, sigma, n_grid = 4000) {
+  if (eta <= 0 || gamma < 0) return(NULL)
+  Hgrid <- seq(0, 1, length.out = n_grid)
+  Cg    <- C_on_budget(Hgrid, w, ybar)
+  muC   <- uprime_C(Cg, sigma)
+  F     <- gamma * (Hgrid^(1/eta)) / muC - w
+  F[!is.finite(F) | Cg <= 0] <- NA_real_
+  
+  for (i in seq_len(length(Hgrid) - 1)) {
+    v1 <- F[i]; v2 <- F[i + 1]
+    if (!is.finite(v1) || !is.finite(v2)) next
+    Hs <- NA_real_
+    if (v1 == 0) {
+      Hs <- Hgrid[i]
+    } else if (v1 * v2 < 0 || v2 == 0) {
+      lo <- Hgrid[i]; hi <- Hgrid[i + 1]
+      if (min(w * lo + ybar, w * hi + ybar) <= 0) next
+      fH <- function(H) gamma * (H^(1/eta)) / uprime_C(w * H + ybar, sigma) - w
+      Hs <- tryCatch(uniroot(fH, c(lo, hi))$root, error = function(e) NA_real_)
+    }
+    if (is.finite(Hs)) {
+      Cs <- w * Hs + ybar
+      if (Cs > 0) {
+        a  <- U_of(Hs, Cs, eta, gamma, sigma)
+        return(list(H = Hs, C = Cs, a = a))
+      }
+    }
+  }
+  
+  Hg <- seq(0, 1, length.out = 20001)
+  Cg <- w * Hg + ybar
+  mask <- Cg > 0 & is.finite(Cg)
+  if (!any(mask)) return(NULL)
+  Uv <- U_of(Hg[mask], Cg[mask], eta, gamma, sigma)
+  j  <- which.max(Uv)
+  list(H = Hg[mask][j], C = Cg[mask][j], a = Uv[j])
+}
+
+# Hicksian tangency at fixed utility a0 for given slope w1
+solve_hicksian <- function(eta, w1, gamma, a0, sigma, n_grid = 4000) {
+  if (eta <= 0 || gamma <= 0) return(NULL)
+  Hgrid <- seq(1e-6, 1 - 1e-6, length.out = n_grid)
+  CH    <- C_on_IC(Hgrid, a0, eta, gamma, sigma)
+  muC   <- uprime_C(CH, sigma)
+  F     <- gamma * (Hgrid^(1/eta)) / muC - w1
+  F[!is.finite(F)] <- NA_real_
+  
+  for (i in seq_len(length(Hgrid) - 1)) {
+    v1 <- F[i]; v2 <- F[i + 1]
+    if (!is.finite(v1) || !is.finite(v2)) next
+    Hs <- NA_real_
+    if (v1 == 0) {
+      Hs <- Hgrid[i]
+    } else if (v1 * v2 < 0 || v2 == 0) {
+      fH <- function(H) {
+        C  <- C_on_IC(H, a0, eta, gamma, sigma)
+        gamma * (H^(1/eta)) / uprime_C(C, sigma) - w1
+      }
+      Hs <- tryCatch(uniroot(fH, c(Hgrid[i], Hgrid[i + 1]))$root, error = function(e) NA_real_)
+    }
+    if (is.finite(Hs)) {
+      Cs <- C_on_IC(Hs, a0, eta, gamma, sigma)
+      return(list(H = Hs, C = Cs, a = a0))
+    }
+  }
+  NULL
+}
+
+# ---------- UI ----------
+ui <- fluidPage(
+  titlePanel("Income vs. Substitution Effects + Labor Supply (wage on y-axis)"),
+  
+  withMathJax(
+    helpText(HTML(
+      "<b>Preferences.</b> \\(U= u(C) - \\gamma\\,H^{1+1/\\eta}/(1+1/\\eta)\\), ",
+      "with \\(u(C) = (C^{1-\\sigma}-1)/(1-\\sigma)\\) (CRRA; \\(\\sigma=1\\Rightarrow\\ln C\\)) and \\(H=1-L\\).<br/>",
+      "<b>Budget.</b> \\(C = wH + \\overline{y}\\). ",
+      "<b>Tangency.</b> \\(w = \\gamma\\,H^{1/\\eta}/u'(C)\\) with \\(u'(C)=C^{-\\sigma}\\).<br/>",
+      "<b>Hicksian substitution:</b> hold \\(U=U_0\\) from the old optimum, change slope to \\(w_1\\), find the new tangency on the same indifference curve."
+    ))
+  ),
+  
+  fluidRow(
+    column(
+      4,
+      wellPanel(
+        h4("Parameters"),
+        sliderInput("eta",   HTML("&eta; (Frisch elasticity)"), 0.1, 3, BASE$eta, step = 0.001),
+        sliderInput("gamma", HTML("&gamma; (disutility of work)"), 0,   5, BASE$gamma, step = 0.001),
+        sliderInput("sigma", HTML("&sigma; (CRRA curvature for consumption)"), 0, 2, BASE$sigma, step = 0.01),
+        sliderInput("ybar",  HTML("&overline{y} = \\(\\pi - T\\) (non-labor income)"), -2, 4, BASE$ybar, step = 0.001),
+        tags$hr(),
+        sliderInput("w0", "Old wage  w₀", 0.01, 5, BASE$w0, step = 0.001),
+        sliderInput("w1", "New wage  w₁", 0.01, 5, BASE$w1, step = 0.001),
+        checkboxInput("show_new_ic", "Show new indifference curve through E₁", TRUE),
+        actionButton("reset", "Reset to Baseline")
+      ),
+      wellPanel(
+        h4("Key points"),
+        htmlOutput("point_text"),
+        tags$small("E₀ = initial optimum; E_S = Hicksian substitution point (same U as E₀, slope w₁); E₁ = final optimum.")
+      )
+    ),
+    column(
+      8,
+      tabsetPanel(
+        tabPanel(
+          "Income vs. Substitution (Single Plot)",
+          br(),
+          plotOutput("plot_is", height = "520px")
+        ),
+        tabPanel(
+          "Labor Supply Curve (y = w)",
+          br(),
+          fluidRow(
+            column(6, sliderInput("wmin", "Wage grid: minimum", 0.01, 5, 0.2, step = 0.01)),
+            column(6, sliderInput("wmax", "Wage grid: maximum", 0.05, 10, 4, step = 0.05))
+          ),
+          sliderInput("wpoints", "Number of wage points", min = 50, max = 600, value = 200, step = 10),
+          checkboxInput("show_comp", "Overlay Hicksian (compensated) supply H^h(w | U₀)", TRUE),
+          tags$small("Marshallian holds ȳ fixed; Hicksian holds utility fixed at U₀ (from w₀)."),
+          br(),
+          plotOutput("plot_supply", height = "520px")
+        )
+      )
+    )
+  ),
+  
+  tags$hr(),
+  tags$small("Tab 1: x = Leisure L ∈ [0,1], y = Consumption C > 0 (H = 1 − L).  Tab 2: x = Hours H, y = Wage w.")
+)
+
+# ---------- Server ----------
+server <- function(input, output, session) {
+  
+  observeEvent(input$reset, {
+    updateSliderInput(session, "eta",   value = BASE$eta)
+    updateSliderInput(session, "gamma", value = BASE$gamma)  # default 2
+    updateSliderInput(session, "sigma", value = BASE$sigma)
+    updateSliderInput(session, "ybar",  value = BASE$ybar)
+    updateSliderInput(session, "w0",    value = BASE$w0)
+    updateSliderInput(session, "w1",    value = BASE$w1)
+    updateSliderInput(session, "wmin",  value = 0.2)
+    updateSliderInput(session, "wmax",  value = 4)
+    updateSliderInput(session, "wpoints", value = 200)
+    updateCheckboxInput(session, "show_comp", value = TRUE)
+    updateCheckboxInput(session, "show_new_ic", value = TRUE)
+  })
+  
+  pts <- reactive({
+    eta   <- input$eta
+    gamma <- input$gamma
+    ybar  <- input$ybar
+    sigma <- input$sigma
+    w0    <- input$w0
+    w1    <- input$w1
+    
+    E0 <- solve_marshallian(eta, w0, ybar, gamma, sigma)
+    if (is.null(E0)) return(NULL)
+    a0 <- E0$a
+    
+    ES <- solve_hicksian(eta, w1, gamma, a0, sigma)
+    ybar_c <- if (!is.null(ES)) ES$C - w1 * ES$H else NA_real_
+    
+    E1 <- solve_marshallian(eta, w1, ybar, gamma, sigma)
+    
+    list(E0 = E0, ES = ES, E1 = E1, a0 = a0, ybar_c = ybar_c)
+  })
+  
+  output$point_text <- renderUI({
+    P <- pts()
+    if (is.null(P)) return(HTML("<span style='color:#666;'>No feasible optimum with C>0.</span>"))
+    
+    fmt <- function(H, C) sprintf("L = <b>%.3f</b>, C = <b>%.3f</b>", 1 - H, C)
+    lines <- character(0)
+    
+    if (!is.null(P$E0)) lines <- c(lines, sprintf("E<sub>0</sub> (old optimum): %s", fmt(P$E0$H, P$E0$C)))
+    if (!is.null(P$ES)) lines <- c(lines, sprintf("E<sub>S</sub> (substitution point): %s", fmt(P$ES$H, P$ES$C)))
+    if (!is.null(P$E1)) lines <- c(lines, sprintf("E<sub>1</sub> (new optimum): %s", fmt(P$E1$H, P$E1$C)))
+    
+    if (length(lines) == 0)
+      HTML("<span style='color:#666;'>Could not compute substitution/income points (check γ>0 and C>0).</span>")
+    else
+      HTML(paste(lines, collapse = "<br/>"))
+  })
+  
+  # ---- Tab 1: Income vs Substitution plot ----
+  output$plot_is <- renderPlot({
+    P <- pts()
+    if (is.null(P)) {
+      plot.new(); title("No feasible points with C>0 for chosen parameters"); return(invisible())
+    }
+    
+    eta    <- input$eta
+    gamma  <- input$gamma
+    sigma  <- input$sigma
+    ybar   <- input$ybar
+    w0     <- input$w0
+    w1     <- input$w1
+    a0     <- P$a0
+    ybar_c <- P$ybar_c
+    
+    L <- seq(0, 1, length.out = 800)
+    H <- 1 - L
+    
+    pieces <- list()
+    
+    # IC through E0
+    C_ic0 <- C_on_IC(H, a0, eta, gamma, sigma)
+    pieces[[length(pieces) + 1]] <- data.frame(L = L, C = C_ic0, kind = "IC (through E₀)")
+    
+    # Old budget
+    C_b0 <- C_on_budget(H, w0, ybar)
+    pieces[[length(pieces) + 1]] <- data.frame(L = L, C = C_b0, kind = "Old budget (w₀)")
+    
+    # Compensated budget
+    if (!is.null(P$ES) && is.finite(ybar_c)) {
+      C_bc <- C_on_budget(H, w1, ybar_c)
+      pieces[[length(pieces) + 1]] <- data.frame(L = L, C = C_bc, kind = "Compensated (w₁, U=U₀)")
+    }
+    
+    # New budget
+    C_b1 <- C_on_budget(H, w1, ybar)
+    pieces[[length(pieces) + 1]] <- data.frame(L = L, C = C_b1, kind = "New budget (w₁)")
+    
+    # IC through E1
+    if (isTRUE(input$show_new_ic) && !is.null(P$E1)) {
+      a1 <- U_of(P$E1$H, P$E1$C, eta, gamma, sigma)
+      C_ic1 <- C_on_IC(H, a1, eta, gamma, sigma)
+      pieces[[length(pieces) + 1]] <- data.frame(L = L, C = C_ic1, kind = "IC (through E₁)")
+    }
+    
+    curves <- do.call(rbind, pieces)
+    
+    pt_df <- data.frame(
+      L = c(1 - P$E0$H, if (!is.null(P$ES)) 1 - P$ES$H else NA, if (!is.null(P$E1)) 1 - P$E1$H else NA),
+      C = c(P$E0$C, if (!is.null(P$ES)) P$ES$C else NA, if (!is.null(P$E1)) P$E1$C else NA),
+      lab = c("E₀", "E_S", "E₁")
+    )
+    pt_df <- pt_df[is.finite(pt_df$L) & is.finite(pt_df$C), ]
+    
+    segs <- data.frame()
+    if (!is.null(P$ES)) {
+      segs <- rbind(segs, data.frame(
+        x = 1 - P$E0$H, y = P$E0$C, xend = 1 - P$ES$H, yend = P$ES$C, what = "Substitution"
+      ))
+    }
+    if (!is.null(P$ES) && !is.null(P$E1)) {
+      segs <- rbind(segs, data.frame(
+        x = 1 - P$ES$H, y = P$ES$C, xend = 1 - P$E1$H, yend = P$E1$C, what = "Income"
+      ))
+    }
+    
+    ymax <- max(0, curves$C, na.rm = TRUE)
+    ymax <- ifelse(is.finite(ymax) && ymax > 0, 1.05 * ymax, 1)
+    
+    col_map <- c(
+      "IC (through E₀)"        = "#1f77b4",
+      "IC (through E₁)"        = "#9ecae1",
+      "Old budget (w₀)"        = "#d62728",
+      "New budget (w₁)"        = "#c51b8a",
+      "Compensated (w₁, U=U₀)" = "#fb9a99"
+    )
+    lty_map <- c(
+      "IC (through E₀)"        = "solid",
+      "IC (through E₁)"        = "22",
+      "Old budget (w₀)"        = "solid",
+      "New budget (w₁)"        = "solid",
+      "Compensated (w₁, U=U₀)" = "22"
+    )
+    
+    ggplot(curves, aes(L, C, color = kind, linetype = kind)) +
+      geom_hline(yintercept = 0, linewidth = 0.2, color = "gray70") +
+      geom_line(linewidth = 1.2, alpha = 0.95) +
+      { if (nrow(segs) > 0)
+        geom_segment(
+          data = segs,
+          aes(x = x, y = y, xend = xend, yend = yend, linetype = NULL, color = NULL),
+          linewidth = 1,
+          arrow = arrow(length = unit(0.25, "cm")),
+          inherit.aes = FALSE
+        )
+      } +
+      { if (nrow(segs) > 0)
+        geom_label(
+          data = transform(segs, lx = (x + xend)/2, ly = (y + yend)/2, lab = what),
+          aes(lx, ly, label = lab),
+          size = 4.2, label.size = 0.25, fill = "white", alpha = 0.9,
+          inherit.aes = FALSE
+        )
+      } +
+      geom_point(data = pt_df, aes(L, C), shape = 21, fill = "black", color = "white", size = 3.2, stroke = 0.6, inherit.aes = FALSE) +
+      geom_label(data = pt_df, aes(L, C, label = lab),
+                 nudge_x = 0.03, nudge_y = 0.03, size = 4.2, label.size = 0.25, inherit.aes = FALSE) +
+      scale_color_manual(values = col_map, breaks = names(col_map)) +
+      scale_linetype_manual(values = lty_map, breaks = names(lty_map)) +
+      coord_cartesian(xlim = c(0, 1), ylim = c(0, ymax)) +
+      labs(x = "Leisure  L", y = "Consumption  C", color = NULL, linetype = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(
+        legend.position = "top",
+        legend.text = element_text(size = 14),
+        legend.title = element_text(size = 14),
+        strip.text = element_text(size = 14)
+      )
+  })
+  
+  # ---- Tab 2: Labor Supply Curve (x = H, y = w) ----
+  supply_df <- reactive({
+    eta    <- input$eta
+    gamma  <- input$gamma
+    sigma  <- input$sigma
+    ybar   <- input$ybar
+    wmin   <- input$wmin
+    wmax   <- max(input$wmax, wmin + 1e-6)
+    nW     <- input$wpoints
+    
+    # U0 from old optimum at w0
+    P0 <- solve_marshallian(eta, input$w0, ybar, gamma, sigma)
+    if (is.null(P0)) return(NULL)
+    a0 <- P0$a
+    
+    wgrid <- seq(wmin, wmax, length.out = nW)
+    
+    Hm <- sapply(wgrid, function(ww) {
+      s <- solve_marshallian(eta, ww, ybar, gamma, sigma)
+      if (is.null(s)) NA_real_ else s$H
+    })
+    
+    if (isTRUE(input$show_comp)) {
+      Hh <- sapply(wgrid, function(ww) {
+        s <- solve_hicksian(eta, ww, gamma, a0, sigma)
+        if (is.null(s)) NA_real_ else s$H
+      })
+      df <- rbind(
+        data.frame(w = wgrid, H = Hm, kind = "Marshallian (ȳ fixed)"),
+        data.frame(w = wgrid, H = Hh, kind = "Hicksian (U = U₀)")
+      )
+    } else {
+      df <- data.frame(w = wgrid, H = Hm, kind = "Marshallian (ȳ fixed)")
+    }
+    
+    df[is.finite(df$H), ]
+  })
+  
+  output$plot_supply <- renderPlot({
+    df <- supply_df()
+    if (is.null(df) || nrow(df) == 0) {
+      plot.new(); title("Supply not available for these parameters"); return(invisible())
+    }
+    
+    # Horizontal markers at w0 and w1 (since wage is on y)
+    hlines <- data.frame(w = c(input$w0, input$w1), lab = c("w₀", "w₁"))
+    xmax <- 1
+    
+    ggplot(df, aes(x = H, y = w, color = kind, linetype = kind)) +
+      geom_line(linewidth = 1.2, alpha = 0.95) +
+      geom_hline(data = hlines, aes(yintercept = w), color = "gray50", linewidth = 0.6, linetype = "dashed", inherit.aes = FALSE) +
+      geom_label(
+        data = transform(hlines, x = xmax, y = w),
+        aes(x = x, y = y, label = lab),
+        hjust = 1.04, vjust = -0.2, size = 4.2, fill = "white", label.size = 0.25,
+        inherit.aes = FALSE
+      ) +
+      scale_color_manual(values = c("Marshallian (ȳ fixed)" = "#1b9e77", "Hicksian (U = U₀)" = "#7570b3")) +
+      scale_linetype_manual(values = c("Marshallian (ȳ fixed)" = "solid", "Hicksian (U = U₀)" = "22")) +
+      coord_cartesian(xlim = c(0, 1), ylim = c(min(df$w, na.rm = TRUE), max(df$w, na.rm = TRUE))) +
+      labs(x = "Hours supplied  H", y = "Wage  w", color = NULL, linetype = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(
+        legend.position = "top",
+        legend.text = element_text(size = 14),
+        legend.title = element_text(size = 14),
+        strip.text = element_text(size = 14)
+      )
+  })
+}
+
+shinyApp(ui, server)
+
+# ---------------------------------- To Do -------------------------------------
+# 1. Toy with the sigma parameter slider. When sigma = 0 agents are risk-neutral.
+#    As sigma gets bigger, the agent is more risk-averse. What do you notice about
+#    the relative size of the income and substitution effects as sigma gets bigger?
+#    Where are the two effects exactly balanced (so leisure doesn't change)?
+# 2. What happens to the labor supply curve when sigma changes?
+# 3. What other elements affect the size of the income and substitution effects?
+# 4. What elements change the labor supply curve? Does this match your expectations?
